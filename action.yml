@@ -1,0 +1,35 @@
+name: "CTF Compose Hardener"
+description: "Scan CTF & security-range docker-compose files for container isolation risks and export SARIF."
+branding:
+  icon: "shield"
+  color: "green"
+inputs:
+  target:
+    description: "Compose file or directory to scan"
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum severity to fail CI (none|low|medium|high|critical)"
+    required: false
+    default: "high"
+  format:
+    description: "Output format (text|json|sarif|github)"
+    required: false
+    default: "github"
+  out:
+    description: "Optional output file path (e.g., results.sarif)"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      run: |
+        ARGS=(scan "${{ inputs.target }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")
+        if [ -n "${{ inputs.out }}" ]; then
+          ARGS+=(--out "${{ inputs.out }}")
+        fi
+        PYTHONPATH="${{ github.action_path }}/src" python -m ctf_compose_hardener.cli "${ARGS[@]}"

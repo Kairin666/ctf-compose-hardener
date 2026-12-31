@@ -1,4 +1,4 @@
-"""CLI entry point for ctf-compose-hardener."""
+"""CLI entry point for ctf-compose-hardener v0.2.0."""
 
 from __future__ import annotations
 
@@ -6,7 +6,15 @@ import argparse
 import json
 from pathlib import Path
 
-from .rules import SEVERITY_ORDER, generate_hardening_overlay, scan_compose_file, to_sarif
+from .rules import (
+    SEVERITY_ORDER,
+    compute_posture,
+    generate_hardening_overlay,
+    load_ignores,
+    scan_compose_file,
+    to_github_annotations,
+    to_sarif,
+)
 
 
 def _collect_files(target: Path) -> list[Path]:
@@ -25,8 +33,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_scan = sub.add_parser("scan", help="Scan compose file(s) for security risks.")
     p_scan.add_argument("target", type=Path)
-    p_scan.add_argument("--format", choices=["text", "json", "sarif"], default="text")
+    p_scan.add_argument("--format", choices=["text", "json", "sarif", "github"], default="text")
     p_scan.add_argument("--fail-on", choices=["none", "low", "medium", "high", "critical"], default="none")
+    p_scan.add_argument("--ignore-file", type=Path, default=None, help="Optional JSON suppression baseline.")
     p_scan.add_argument("--out", type=Path, default=None)
 
     p_fix = sub.add_parser("overlay", help="Generate a non-destructive hardened compose overlay.")
@@ -43,20 +52,25 @@ def main(argv: list[str] | None = None) -> int:
             print(overlay, end="")
         return 0
 
+    ignores = load_ignores(args.ignore_file)
     files = _collect_files(args.target)
     findings = []
     for f in files:
-        findings.extend(scan_compose_file(f))
+        findings.extend(scan_compose_file(f, ignores=ignores))
+    posture = compute_posture(findings)
 
     if args.format == "json":
-        output = json.dumps([x.to_dict() for x in findings], indent=2) + "\n"
+        output = json.dumps({"posture": posture, "findings": [x.to_dict() for x in findings]}, indent=2) + "\n"
     elif args.format == "sarif":
         output = json.dumps(to_sarif(findings), indent=2) + "\n"
+    elif args.format == "github":
+        output = to_github_annotations(findings) + f"Posture score: {posture['score']}/100 (Grade {posture['grade']})\n"
     else:
+        header = f"Posture: {posture['score']}/100 (Grade {posture['grade']}) · {len(findings)} finding(s) across {len(files)} file(s)"
         if not findings:
-            output = f"OK: 0 findings across {len(files)} compose file(s).\n"
+            output = header + "\n"
         else:
-            lines = [f"Found {len(findings)} finding(s) across {len(files)} compose file(s):"]
+            lines = [header]
             for x in findings:
                 lines.append(f"  [{x.severity.upper():8}] {x.rule_id} {x.file} ({x.service}): {x.message}")
             output = "\n".join(lines) + "\n"
