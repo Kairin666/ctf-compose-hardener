@@ -1,0 +1,23 @@
+services:
+  web:
+    image: python:3.12-slim
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      APP_FLAG: "${APP_FLAG}"
+    networks:
+      - lab_internal
+
+networks:
+  lab_internal:
+    internal: true

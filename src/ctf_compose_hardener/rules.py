@@ -1,0 +1,182 @@
+"""Security audit rules and SARIF/overlay generators for docker-compose."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from .parser import parse_compose_yaml
+
+SEVERITY_ORDER = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+SECRET_KEY_RE = re.compile(r"(password|secret|token|api[_-]?key|private[_-]?key|flag)", re.I)
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    severity: str
+    service: str
+    file: str
+    message: str
+    remediation: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _iter_env(env: Any) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if isinstance(env, dict):
+        for k, v in env.items():
+            pairs.append((str(k), str(v if v is not None else "")))
+    elif isinstance(env, list):
+        for item in env:
+            text = str(item)
+            if "=" in text:
+                k, v = text.split("=", 1)
+                pairs.append((k.strip(), v.strip()))
+    return pairs
+
+
+def _is_loopback_port(spec: str) -> bool:
+    s = spec.strip().strip("'\"")
+    if s.startswith("127.0.0.1:") or s.startswith("[::1]:") or s.startswith("localhost:"):
+        return True
+    return False
+
+
+def scan_compose_file(path: str | Path) -> list[Finding]:
+    p = Path(path)
+    data = parse_compose_yaml(p.read_text(encoding="utf-8"))
+    services = data.get("services") or {}
+    if not isinstance(services, dict):
+        return []
+    findings: list[Finding] = []
+    fname = str(p.as_posix())
+
+    for svc_name, cfg in services.items():
+        if not isinstance(cfg, dict):
+            continue
+        add = lambda rid, sev, msg, rem: findings.append(Finding(rid, sev, svc_name, fname, msg, rem))
+
+        if cfg.get("privileged") is True:
+            add("CH001", "critical", "Container runs in privileged mode.", "Remove `privileged: true` and grant only specific capabilities.")
+
+        net_mode = str(cfg.get("network_mode") or "").lower()
+        if net_mode == "host" or str(cfg.get("pid") or "").lower() == "host" or str(cfg.get("ipc") or "").lower() == "host":
+            add("CH002", "critical", "Container shares a host namespace (network/pid/ipc).", "Use an isolated internal bridge network instead of host namespaces.")
+
+        volumes = cfg.get("volumes") or []
+        if isinstance(volumes, list):
+            for vol in volumes:
+                vstr = str(vol)
+                if "docker.sock" in vstr:
+                    add("CH003", "critical", "Mounts the Docker socket inside the container.", "Remove docker.sock mount to prevent trivial host escape.")
+                elif vstr.startswith("/:") or vstr.startswith("/etc:") or vstr.startswith("/proc:"):
+                    add("CH003", "high", f"Mounts sensitive host path `{vstr}`.", "Avoid mounting host system directories into challenge containers.")
+
+        ports = cfg.get("ports") or []
+        if isinstance(ports, list):
+            for port in ports:
+                pstr = str(port)
+                if not _is_loopback_port(pstr):
+                    add("CH004", "medium", f"Port `{pstr}` is not explicitly bound to loopback.", "Bind local lab ports to `127.0.0.1:HOST:CONTAINER`.")
+
+        if cfg.get("read_only") is not True:
+            add("CH005", "medium", "Root filesystem is writable (`read_only: true` not set).", "Set `read_only: true` and mount `/tmp` via `tmpfs`.")
+
+        cap_drop = [str(c).upper() for c in (cfg.get("cap_drop") or [])] if isinstance(cfg.get("cap_drop"), list) else []
+        if "ALL" not in cap_drop:
+            add("CH006", "medium", "Container does not drop all Linux capabilities.", "Add `cap_drop: [ALL]` and add back only minimal caps if needed.")
+
+        sec_opt = [str(s).lower() for s in (cfg.get("security_opt") or [])] if isinstance(cfg.get("security_opt"), list) else []
+        if not any("no-new-privileges" in s for s in sec_opt):
+            add("CH007", "medium", "Missing `no-new-privileges:true` security option.", "Add `security_opt: [no-new-privileges:true]`.")
+
+        if "mem_limit" not in cfg and not (isinstance(cfg.get("deploy"), dict) and "resources" in cfg["deploy"]):
+            add("CH008", "low", "No explicit memory limit configured.", "Set `mem_limit: 512m` (or deploy.resources.limits.memory).")
+
+        if "pids_limit" not in cfg:
+            add("CH009", "low", "No explicit `pids_limit` configured (fork-bomb risk).", "Set `pids_limit: 128` to cap runaway processes.")
+
+        user = str(cfg.get("user") or "").strip().lower()
+        if user in {"", "0", "root", "0:0"}:
+            add("CH010", "low", "Service runs as root (or omits `user:`).", "Run as a dedicated non-root UID/GID (e.g., `1000:1000`).")
+
+        for k, v in _iter_env(cfg.get("environment")):
+            if SECRET_KEY_RE.search(k) and v and not v.startswith("${"):
+                add("CH011", "high", f"Environment variable `{k}` appears to contain a hardcoded literal.", "Use `${VAR}` substitution from a secret store or `.env` ignored by git.")
+
+        image = str(cfg.get("image") or "").strip()
+        if image and (image.endswith(":latest") or (":" not in image and "@sha256:" not in image)):
+            add("CH012", "low", f"Image `{image}` is unpinned (`:latest` or no tag).", "Pin an explicit version tag or immutable `@sha256:` digest.")
+
+    return findings
+
+
+def generate_hardening_overlay(path: str | Path) -> str:
+    """Generate a non-destructive docker-compose.hardened.yml override snippet."""
+    data = parse_compose_yaml(Path(path).read_text(encoding="utf-8"))
+    services = data.get("services") or {}
+    lines = [
+        "# Generated by ctf-compose-hardener (review before applying)",
+        "services:",
+    ]
+    for svc_name in services:
+        lines.extend(
+            [
+                f"  {svc_name}:",
+                "    read_only: true",
+                "    tmpfs:",
+                "      - /tmp:rw,noexec,nosuid,size=64m",
+                "    cap_drop:",
+                "      - ALL",
+                "    security_opt:",
+                "      - no-new-privileges:true",
+                "    pids_limit: 128",
+                "    mem_limit: 512m",
+                "    networks:",
+                "      - challenge_isolated",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "networks:",
+            "  challenge_isolated:",
+            "    internal: true",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def to_sarif(findings: list[Finding]) -> dict[str, Any]:
+    """Export findings in SARIF 2.1.0 format for GitHub Code Scanning."""
+    level_map = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
+    return {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "ctf-compose-hardener",
+                        "version": "0.1.0",
+                        "informationUri": "https://github.com/Kairin666/ctf-compose-hardener",
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": f.rule_id,
+                        "level": level_map.get(f.severity, "note"),
+                        "message": {"text": f"[{f.service}] {f.message} Remediation: {f.remediation}"},
+                        "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.file}}}],
+                    }
+                    for f in findings
+                ],
+            }
+        ],
+    }
